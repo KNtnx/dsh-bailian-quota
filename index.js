@@ -17,10 +17,10 @@
  *
  * @module dsh-bailian-quota
  */
-import { execFile } from 'node:child_process'
+import { exec, execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 
 /**
  * How a failed CLI read should be explained.
@@ -63,6 +63,31 @@ const HISTORY_MIN_GAP_MS = 55_000
 const HISTORY_MIN_DELTA = 0.0005
 
 /**
+ * First file among `names` that exists in one of `dirs`.
+ *
+ * Name priority wins over directory priority: a `bl.exe` anywhere beats a
+ * `bl.cmd` found earlier in PATH.
+ *
+ * @param names - candidate file names, highest priority first.
+ * @param dirs - directories to inspect, in PATH order.
+ * @returns the absolute path of the first hit, or undefined.
+ */
+function firstExisting(names, dirs) {
+  for (const name of names) {
+    for (const dir of dirs) {
+      if (dir === undefined || dir.trim() === '') continue
+      const candidate = join(dir, name)
+      try {
+        if (statSync(candidate).isFile()) return candidate
+      } catch {
+        // A PATH entry can be missing or unreadable; keep searching.
+      }
+    }
+  }
+  return undefined
+}
+
+/**
  * Resolve the `bl` executable.
  *
  * The harness process PATH does not always contain the version-manager shim a
@@ -70,11 +95,24 @@ const HISTORY_MIN_DELTA = 0.0005
  * The environment override wins, then the well-known install locations, then
  * PATH as a last resort.
  *
+ * On Windows the CLI is an npm shim: CreateProcess never applies PATHEXT, so a
+ * bare `bl` raises ENOENT even when `bl.cmd` is on PATH. Resolve that shim
+ * to a full path here and let runBl() launch it through the command shell.
+ *
  * @returns an executable path to spawn.
  */
 function resolveBlPath() {
   const override = process.env.DSH_BAILIAN_BL
   if (override !== undefined && override.trim() !== '') return override
+  if (process.platform === 'win32') {
+    const dirs = [
+      ...(process.env.PATH ?? '').split(delimiter),
+      process.env.APPDATA === undefined ? undefined : join(process.env.APPDATA, 'npm'),
+      process.env.ProgramFiles === undefined ? undefined : join(process.env.ProgramFiles, 'nodejs'),
+    ]
+    const shim = firstExisting(['bl.exe', 'bl.cmd', 'bl.bat'], dirs)
+    if (shim !== undefined) return shim
+  }
   const home = homedir()
   const candidates = [join(home, '.local', 'bin', 'bl'), '/usr/local/bin/bl', '/usr/bin/bl']
   try {
@@ -131,9 +169,16 @@ function writeHistory(points) {
 function runBl() {
   const bin = resolveBlPath()
   const args = ['usage', 'token-plan', '--output', 'json']
-  const env = { ...process.env, PATH: `${dirname(bin)}:${process.env.PATH ?? ''}` }
+  // Keep the child PATH valid on Windows (':' would corrupt it) and drop the
+  // prefix when the CLI is resolved by name, so a bare `.` never shadows PATH.
+  const env = { ...process.env }
+  if (isAbsolute(bin)) {
+    const pathKey = Object.keys(env).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH'
+    env[pathKey] = `${dirname(bin)}${delimiter}${env[pathKey] ?? ''}`
+  }
+  const options = { timeout: CLI_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env, windowsHide: true }
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: CLI_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env, windowsHide: true }, (error, stdout, stderr) => {
+    const onResult = (error, stdout, stderr) => {
       if (error !== null) {
         const detail = String(stderr ?? '').trim().slice(0, 300)
         reject(new Error(detail === '' ? `bl CLI 调用失败：${error.message}` : `bl CLI 调用失败：${detail}`))
@@ -160,7 +205,14 @@ function runBl() {
         /** False when the console answered without quota rows. */
         hasQuotaData: parsed?.hasQuotaData !== false,
       })
-    })
+    }
+    // Node cannot spawn a batch shim without a shell, so run `.cmd`/`.bat`
+    // through cmd.exe with the quoted path; exec() forwards the text verbatim.
+    if (process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(bin)) {
+      exec(`"${bin}" ${args.join(' ')}`, options, onResult)
+      return
+    }
+    execFile(bin, args, options, onResult)
   })
 }
 
